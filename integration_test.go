@@ -57,6 +57,10 @@ func TestMain(m *testing.M) {
 		fmt.Fprintln(os.Stderr, "aria2g: start aria2c integration daemon:", err)
 		os.Exit(1)
 	}
+	exited := make(chan error, 1)
+	go func() {
+		exited <- cmd.Wait()
+	}()
 	endpoint := "http://127.0.0.1:" + strconv.Itoa(port) + "/jsonrpc"
 	ready := false
 	client, _ := NewWithConfig(Config{Endpoint: endpoint, Secret: secret, Timeout: 200 * time.Millisecond})
@@ -68,8 +72,7 @@ func TestMain(m *testing.M) {
 		time.Sleep(25 * time.Millisecond)
 	}
 	if !ready {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
+		killIntegrationDaemon(cmd, exited)
 		_ = os.RemoveAll(tempDir)
 		fmt.Fprintln(os.Stderr, "aria2g: aria2c integration daemon did not become ready")
 		os.Exit(1)
@@ -77,10 +80,37 @@ func TestMain(m *testing.M) {
 	_ = os.Setenv("ARIA2G_ENDPOINT", endpoint)
 	_ = os.Setenv("ARIA2G_SECRET", secret)
 	code := m.Run()
-	_ = cmd.Process.Kill()
-	_ = cmd.Wait()
+	stopIntegrationDaemon(client, cmd, exited)
 	_ = os.RemoveAll(tempDir)
 	os.Exit(code)
+}
+
+func stopIntegrationDaemon(client *Client, cmd *exec.Cmd, exited <-chan error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	_ = client.ForceShutdown(ctx)
+	cancel()
+	if waitForIntegrationDaemon(exited, 5*time.Second) {
+		return
+	}
+	killIntegrationDaemon(cmd, exited)
+}
+
+func killIntegrationDaemon(cmd *exec.Cmd, exited <-chan error) {
+	_ = cmd.Process.Kill()
+	if !waitForIntegrationDaemon(exited, 5*time.Second) {
+		fmt.Fprintln(os.Stderr, "aria2g: timed out waiting for integration daemon to stop")
+	}
+}
+
+func waitForIntegrationDaemon(exited <-chan error, timeout time.Duration) bool {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-exited:
+		return true
+	case <-timer.C:
+		return false
+	}
 }
 
 // Set ARIA2G_ENDPOINT to use an existing aria2 RPC server instead of the
