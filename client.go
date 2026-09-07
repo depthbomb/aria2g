@@ -626,7 +626,8 @@ func DialWebSocket(ctx context.Context, endpoint, secret string) (*Client, error
 }
 
 // DialWebSocketWithConfig connects using aria2's WebSocket JSON-RPC transport and the supplied configuration. The
-// caller must close the returned Client.
+// caller must close the returned Client. Handshake redirects are rejected, even when HTTPClient permits them, so RPC
+// credentials cannot be sent to a different endpoint.
 func DialWebSocketWithConfig(ctx context.Context, cfg Config) (*Client, error) {
 	if ctx == nil {
 		return nil, errors.New("aria2g: nil context")
@@ -660,7 +661,12 @@ func DialWebSocketWithConfig(ctx context.Context, cfg Config) (*Client, error) {
 		return nil, errors.New("aria2g: NotificationBuffer must not be negative")
 	}
 
-	conn, resp, err := websocket.Dial(ctx, endpoint, &websocket.DialOptions{HTTPClient: hc})
+	hc.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	conn, resp, err := websocket.Dial(ctx, endpoint, &websocket.DialOptions{
+		HTTPClient: hc,
+	})
 	// websocket.Dial owns the upgraded connection body and closes the original body on handshake errors. It may return
 	// a replayable error body, however, so close that body after extracting the status below.
 	if resp != nil && resp.Body != nil {
