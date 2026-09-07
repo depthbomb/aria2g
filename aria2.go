@@ -1,6 +1,10 @@
 package aria2g
 
-import "context"
+import (
+	"context"
+	"fmt"
+	"strconv"
+)
 
 // AddURI adds a download from one or more source URIs and returns its GID. position is optional; nil appends the
 // download to aria2's queue.
@@ -297,10 +301,24 @@ func (c *Client) GetFiles(ctx context.Context, gid string) ([]File, error) {
 	return r, c.call(ctx, "getFiles", &r, gid)
 }
 
-// GetURIs returns the source URIs for the one-based fileIndex in a download.
+// GetURIs returns the source URIs for the one-based fileIndex in a download using getFiles. aria2.getUris has no
+// file-index parameter. An invalid or missing file index returns an error.
 func (c *Client) GetURIs(ctx context.Context, gid string, fileIndex int) ([]URI, error) {
-	var r []URI
-	return r, c.call(ctx, "getUris", &r, gid, fileIndex)
+	if fileIndex < 1 {
+		return nil, fmt.Errorf("aria2g: file index must be positive, got %d", fileIndex)
+	}
+	files, err := c.GetFiles(ctx, gid)
+	if err != nil {
+		return nil, err
+	}
+	want := strconv.Itoa(fileIndex)
+	for _, file := range files {
+		if file.Index == want {
+			return file.URIs, nil
+		}
+	}
+
+	return nil, fmt.Errorf("aria2g: file index %d not found in download %q", fileIndex, gid)
 }
 
 // GetPeers returns connected BitTorrent peers for a download.

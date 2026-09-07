@@ -295,6 +295,14 @@ func TestLiveWebSocketDownloadLifecycle(t *testing.T) {
 	if err != nil || status.GID != gid {
 		t.Fatalf("status=%#v err=%v", status, err)
 	}
+	uris, err := client.GetURIs(ctx, gid, 1)
+	if err != nil || len(uris) != 1 || uris[0].URI != payload.URL+"/payload.bin" {
+		t.Fatalf("file URIs=%#v err=%v", uris, err)
+	}
+
+	if _, err := client.GetURIs(ctx, gid, 2); err == nil {
+		t.Fatal("GetURIs accepted a nonexistent file index")
+	}
 	piece, err := client.GetPieceStat(ctx, gid)
 	if err != nil || piece.TotalLength == "" {
 		t.Fatalf("piece=%#v err=%v", piece, err)
