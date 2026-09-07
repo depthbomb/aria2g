@@ -475,3 +475,40 @@ func TestWebSocketBatchIgnoresCanceledReply(t *testing.T) {
 		}
 	}
 }
+
+func TestWebSocketResponseLimitError(t *testing.T) {
+	for _, batch := range []bool{false, true} {
+		name := "call"
+		if batch {
+			name = "batch"
+		}
+		t.Run(name, func(t *testing.T) {
+			server := newRPCWebSocketServer(t, func(_ []byte) []byte {
+				return []byte(strings.Repeat("x", 65))
+			})
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			client, err := DialWebSocketWithConfig(ctx, Config{
+				Endpoint:         server.URL,
+				MaxResponseBytes: 64,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+			var result string
+			if batch {
+				_, err = client.Batch(ctx, []MethodCall{{Method: "getVersion"}})
+			} else {
+				err = client.Call(ctx, "getVersion", &result)
+			}
+			if !errors.Is(err, ErrResponseTooLarge) || !errors.Is(err, websocket.ErrMessageTooBig) {
+				t.Fatalf("error = %v, want both public and underlying size errors", err)
+			}
+
+			if err := client.Call(ctx, "getVersion", &result); !errors.Is(err, ErrResponseTooLarge) {
+				t.Fatalf("closed client error = %v", err)
+			}
+		})
+	}
+}

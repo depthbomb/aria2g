@@ -902,6 +902,9 @@ func (ws *wsTransport) readLoop() {
 	for {
 		kind, data, err := ws.conn.Read(context.Background())
 		if err != nil {
+			if errors.Is(err, websocket.ErrMessageTooBig) {
+				err = errors.Join(ErrResponseTooLarge, err)
+			}
 			ws.fail(fmt.Errorf("aria2g: WebSocket read: %w", err))
 			return
 		}
