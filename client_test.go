@@ -45,14 +45,34 @@ func TestCallAddsTokenAndDecodes(t *testing.T) {
 }
 
 func TestCallReturnsRPCError(t *testing.T) {
-	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(response{Error: &RPCError{Code: 1, Message: "bad"}})
-	}))
-	defer s.Close()
-	c, _ := New(s.URL, "")
-	var out string
-	if err := c.Call(context.Background(), "aria2.nope", &out); err == nil {
-		t.Fatal("expected error")
+	for _, status := range []int{http.StatusOK, http.StatusBadRequest} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req request
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					t.Error(err)
+					return
+				}
+				w.WriteHeader(status)
+				_ = json.NewEncoder(w).Encode(response{
+					JSONRPC: "2.0",
+					ID:      req.ID,
+					Error: &RPCError{
+						Code:    1,
+						Message: "bad",
+						Data:    json.RawMessage(`{"detail":"failure"}`),
+					},
+				})
+			}))
+			defer s.Close()
+			c, _ := New(s.URL, "")
+			var out string
+			err := c.Call(context.Background(), "aria2.nope", &out)
+			var rpcErr *RPCError
+			if !errors.As(err, &rpcErr) || rpcErr.Code != 1 || rpcErr.Message != "bad" || string(rpcErr.Data) != `{"detail":"failure"}` {
+				t.Fatalf("error = %#v, want structured RPC error", err)
+			}
+		})
 	}
 }
 

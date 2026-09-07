@@ -98,7 +98,8 @@ memory without bound. Set `Config.NotificationBuffer` to tune the bound.
 
 ## Errors and limits
 
-aria2 failures are returned as `*aria2g.RPCError`. Non-success HTTP statuses are `*aria2g.HTTPError`. Responses are
+aria2 failures are returned as `*aria2g.RPCError`, including matching JSON-RPC error envelopes sent with HTTP 400.
+Other non-success HTTP responses are `*aria2g.HTTPError`. Responses are
 limited to 16 MiB by default; configure `MaxResponseBytes`, request `Timeout`, TLS settings, or a custom HTTP client with
 `NewWithConfig` / `DialWebSocketWithConfig`. Individual calls can always be canceled through their context.
 

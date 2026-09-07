@@ -309,3 +309,31 @@ func TestWebSocketCancellationDuringWrite(t *testing.T) {
 		t.Fatalf("healthy call after write cancellation: %v", err)
 	}
 }
+
+func TestHTTPErrorEnvelopeValidation(t *testing.T) {
+	for _, body := range []string{
+		"proxy unavailable",
+		`{"jsonrpc":"2.0","id":999,"error":{"code":1,"message":"bad"}}`,
+		`{"jsonrpc":"1.0","id":1,"error":{"code":1,"message":"bad"}}`,
+		`{"jsonrpc":"2.0","id":1,"result":"ok","error":{"code":1,"message":"bad"}}`,
+		`{"jsonrpc":"2.0","id":1,"result":"ok"}`,
+	} {
+		t.Run(body, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(body))
+			}))
+			defer server.Close()
+			client, err := New(server.URL, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var result string
+			err = client.Call(context.Background(), "getVersion", &result)
+			var httpErr *HTTPError
+			if !errors.As(err, &httpErr) || httpErr.StatusCode != http.StatusBadRequest || httpErr.Body != body {
+				t.Fatalf("error = %v, want HTTP error retaining body", err)
+			}
+		})
+	}
+}

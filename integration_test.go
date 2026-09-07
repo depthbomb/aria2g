@@ -3,6 +3,7 @@ package aria2g
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -132,6 +133,25 @@ func TestLiveGetVersion(t *testing.T) {
 	}
 	if v.Version == "" {
 		t.Fatal("aria2 returned no version")
+	}
+}
+
+func TestLiveHTTPRPCError(t *testing.T) {
+	endpoint := os.Getenv("ARIA2G_ENDPOINT")
+	if endpoint == "" {
+		t.Skip("ARIA2G_ENDPOINT is not set")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	client, err := New(endpoint, os.Getenv("ARIA2G_SECRET"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var result string
+	err = client.Call(ctx, "noSuchMethod", &result)
+	var rpcErr *RPCError
+	if !errors.As(err, &rpcErr) || rpcErr.Code != 1 {
+		t.Fatalf("error = %v, want RPCError code 1", err)
 	}
 }
 

@@ -387,6 +387,17 @@ func (c *Client) doHTTP(ctx context.Context, payload, out any) error {
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		if req, ok := payload.(request); ok {
+			var rpc response
+			if json.Unmarshal(data, &rpc) == nil && rpc.Error != nil {
+				var result json.RawMessage
+				err := decodeResponse(req.ID, rpc, &result)
+				if err == rpc.Error {
+					return err
+				}
+			}
+		}
+
 		return &HTTPError{StatusCode: resp.StatusCode, Status: resp.Status, Body: strings.TrimSpace(string(data))}
 	}
 
