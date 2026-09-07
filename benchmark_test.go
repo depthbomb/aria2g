@@ -193,3 +193,22 @@ func BenchmarkNotificationDecode(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkHTTPResponseKnownLength(b *testing.B) {
+	for _, size := range []int{4 << 10, 1 << 20} {
+		b.Run(byteSizeName(size), func(b *testing.B) {
+			payload := bytes.Repeat([]byte("x"), size)
+			reader := bytes.NewReader(payload)
+			b.SetBytes(int64(size))
+			b.ReportAllocs()
+			for b.Loop() {
+				reader.Reset(payload)
+				data, err := readHTTPResponse(reader, DefaultMaxResponseBytes, int64(size))
+				if err != nil {
+					b.Fatal(err)
+				}
+				benchmarkBytes = data
+			}
+		})
+	}
+}

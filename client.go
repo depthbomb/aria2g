@@ -381,7 +381,7 @@ func (c *Client) doHTTP(ctx context.Context, payload, out any) error {
 	}
 	defer resp.Body.Close()
 
-	data, err := readLimited(resp.Body, c.maxBytes)
+	data, err := readHTTPResponse(resp.Body, c.maxBytes, resp.ContentLength)
 	if err != nil {
 		return err
 	}
@@ -406,6 +406,29 @@ func (c *Client) doHTTP(ctx context.Context, payload, out any) error {
 	}
 
 	return nil
+}
+
+func readHTTPResponse(r io.Reader, limit, contentLength int64) ([]byte, error) {
+	// Content-Length is only a sizing hint. Cap preallocation and keep enforcing the limit on bytes actually read.
+	if contentLength <= 0 || contentLength > limit || contentLength > 1<<20 {
+		return readLimited(r, limit)
+	}
+	reader := r
+	if limit < math.MaxInt64 {
+		reader = io.LimitReader(r, limit+1)
+	}
+	var buffer bytes.Buffer
+	// ReadFrom reserves MinRead bytes before checking EOF, so leave room for that final read without another growth.
+	buffer.Grow(int(contentLength) + bytes.MinRead)
+	if _, err := buffer.ReadFrom(reader); err != nil {
+		return nil, fmt.Errorf("aria2g: read response: %w", err)
+	}
+
+	if int64(buffer.Len()) > limit {
+		return nil, ErrResponseTooLarge
+	}
+
+	return buffer.Bytes(), nil
 }
 
 func readLimited(r io.Reader, limit int64) ([]byte, error) {
