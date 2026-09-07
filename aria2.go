@@ -247,7 +247,7 @@ func (c *Client) PurgeDownloadResult(ctx context.Context) error {
 	return c.call(ctx, "purgeDownloadResult", &r)
 }
 
-// RemoveDownloadResult removes one completed or errored result and returns its GID.
+// RemoveDownloadResult removes one completed, errored, or removed download result and returns "OK" on success.
 func (c *Client) RemoveDownloadResult(ctx context.Context, gid string) (string, error) {
 	var r string
 	return r, c.call(ctx, "removeDownloadResult", &r, gid)
