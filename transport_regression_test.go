@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -510,5 +511,60 @@ func TestWebSocketResponseLimitError(t *testing.T) {
 				t.Fatalf("closed client error = %v", err)
 			}
 		})
+	}
+}
+
+func TestWebSocketBufferedNotificationsSurviveServerClose(t *testing.T) {
+	const count = 5
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		for i := range count {
+			data, _ := json.Marshal(Notification{
+				Method: NotificationDownloadComplete,
+				Params: json.RawMessage(`[{"gid":"` + strconv.Itoa(i) + `"}]`),
+			})
+			if err := conn.Write(r.Context(), websocket.MessageText, data); err != nil {
+				return
+			}
+		}
+	}))
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	client, err := DialWebSocketWithConfig(ctx, Config{
+		Endpoint:           server.URL,
+		NotificationBuffer: count,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	select {
+	case <-client.ws.closed:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	for i := range count {
+		select {
+		case notification, ok := <-client.Notifications():
+			event, err := notification.DecodeEvent()
+			if !ok || err != nil || event.GID != strconv.Itoa(i) {
+				t.Fatalf("event %d: open=%v event=%+v error=%v", i, ok, event, err)
+			}
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	select {
+	case _, ok := <-client.Notifications():
+		if ok {
+			t.Fatal("notification channel is still open")
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
 	}
 }

@@ -666,8 +666,6 @@ type wsTransport struct {
 	closeOnce     sync.Once
 	err           error
 	notifications chan Notification
-	notifyInput   chan Notification
-	notifyBuffer  int
 }
 
 // DialWebSocket connects using aria2's WebSocket JSON-RPC transport. The returned Client supports all typed methods and
@@ -744,14 +742,11 @@ func DialWebSocketWithConfig(ctx context.Context, cfg Config) (*Client, error) {
 		pending:       make(map[uint64]chan response),
 		batches:       make(map[uint64]*wsBatch),
 		closed:        make(chan struct{}),
-		notifications: make(chan Notification),
-		notifyInput:   make(chan Notification),
-		notifyBuffer:  notifyBuffer,
+		notifications: make(chan Notification, notifyBuffer),
 	}
 
 	c := &Client{endpoint: endpoint, secret: cfg.Secret, http: hc, maxBytes: maxBytes, ws: ws}
 
-	go ws.dispatchNotifications()
 	go ws.readLoop()
 
 	return c, nil
@@ -922,6 +917,8 @@ func (ws *wsTransport) unregister(id uint64) {
 }
 
 func (ws *wsTransport) readLoop() {
+	defer close(ws.notifications)
+
 	for {
 		kind, data, err := ws.conn.Read(context.Background())
 		if err != nil {
@@ -1018,11 +1015,20 @@ func (ws *wsTransport) route(data []byte) error {
 		}
 
 		select {
-		case ws.notifyInput <- Notification{Method: message.Method, Params: message.Params}:
 		case <-ws.closed:
+			return nil
+		default:
 		}
 
-		return nil
+		select {
+		case ws.notifications <- Notification{
+			Method: message.Method,
+			Params: message.Params,
+		}:
+			return nil
+		default:
+			return ErrNotificationOverflow
+		}
 	}
 	rpc := response{
 		JSONRPC: message.JSONRPC,
@@ -1078,33 +1084,4 @@ func (ws *wsTransport) closeError() error {
 	}
 
 	return ErrClientClosed
-}
-
-func (ws *wsTransport) dispatchNotifications() {
-	defer close(ws.notifications)
-
-	queue := make([]Notification, 0)
-
-	for {
-		var output chan Notification
-		var next Notification
-		if len(queue) > 0 {
-			output = ws.notifications
-			next = queue[0]
-		}
-		select {
-		case notification := <-ws.notifyInput:
-			if len(queue) >= ws.notifyBuffer {
-				ws.fail(ErrNotificationOverflow)
-				return
-			}
-
-			queue = append(queue, notification)
-		case output <- next:
-			queue[0] = Notification{}
-			queue = queue[1:]
-		case <-ws.closed:
-			return
-		}
-	}
 }
