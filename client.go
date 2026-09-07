@@ -64,8 +64,9 @@ type Config struct {
 	// HTTPClient supplies the transport used for HTTP requests and WebSocket handshakes. A shallow copy is made before
 	// applying other Config fields. Nil uses http.DefaultClient.
 	HTTPClient *http.Client
-	// Timeout replaces HTTPClient.Timeout when nonzero. Per-call contexts can impose shorter deadlines. A negative
-	// value is invalid.
+	// Timeout replaces HTTPClient.Timeout when nonzero. It also bounds an individual WebSocket write (default 30s).
+	// Per-call contexts can stop waiting earlier. Canceling a call after its WebSocket write starts does not interrupt
+	// that write; the operation may still execute on the server. A negative value is invalid.
 	Timeout time.Duration
 	// TLSConfig configures TLS for HTTPS and WSS endpoints. It is cloned before use and requires HTTPClient.Transport
 	// to be nil or an *http.Transport.
@@ -289,6 +290,10 @@ func (c *Client) Call(ctx context.Context, method string, result any, params ...
 		return errors.New("aria2g: nil context")
 	}
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	if err := validateResult(result); err != nil {
 		return err
 	}
@@ -452,6 +457,10 @@ func (c *Client) Batch(ctx context.Context, calls []MethodCall) ([]BatchResult, 
 		return nil, errors.New("aria2g: nil context")
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	if c == nil {
 		return nil, errors.New("aria2g: nil client")
 	}
@@ -609,6 +618,8 @@ func (n Notification) DecodeEvent() (Event, error) {
 type wsTransport struct {
 	conn          *websocket.Conn
 	maxBytes      int64
+	writeSlot     chan struct{}
+	writeTimeout  time.Duration
 	mu            sync.Mutex
 	pending       map[uint64]chan response
 	closed        chan struct{}
@@ -681,9 +692,15 @@ func DialWebSocketWithConfig(ctx context.Context, cfg Config) (*Client, error) {
 	}
 
 	conn.SetReadLimit(maxBytes)
+	writeTimeout := cfg.Timeout
+	if writeTimeout == 0 {
+		writeTimeout = 30 * time.Second
+	}
 	ws := &wsTransport{
 		conn:          conn,
 		maxBytes:      maxBytes,
+		writeSlot:     make(chan struct{}, 1),
+		writeTimeout:  writeTimeout,
 		pending:       make(map[uint64]chan response),
 		closed:        make(chan struct{}),
 		notifications: make(chan Notification),
@@ -733,7 +750,7 @@ func (ws *wsTransport) call(ctx context.Context, req request) (response, error) 
 		return response{}, fmt.Errorf("aria2g: encode request: %w", err)
 	}
 
-	if err := ws.conn.Write(ctx, websocket.MessageText, body); err != nil {
+	if err := ws.write(ctx, body); err != nil {
 		ws.unregister(req.ID)
 		return response{}, fmt.Errorf("aria2g: WebSocket write: %w", err)
 	}
@@ -764,7 +781,7 @@ func (ws *wsTransport) batch(ctx context.Context, requests []request) ([]respons
 
 	body, err := json.Marshal(requests)
 	if err == nil {
-		err = ws.conn.Write(ctx, websocket.MessageText, body)
+		err = ws.write(ctx, body)
 	}
 
 	if err != nil {
@@ -792,6 +809,51 @@ func (ws *wsTransport) batch(ctx context.Context, requests []request) ([]respons
 	}
 
 	return responses, nil
+}
+
+func (ws *wsTransport) write(ctx context.Context, body []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	select {
+	case ws.writeSlot <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-ws.closed:
+		return ws.closeError()
+	}
+
+	if err := ctx.Err(); err != nil {
+		<-ws.writeSlot
+
+		return err
+	}
+
+	// Only one write goroutine may run at a time. Caller cancellation releases the caller, while the transport's own
+	// deadline bounds the write and Close interrupts it by closing the connection.
+	done := make(chan error, 1)
+	go func() {
+		defer func() {
+			<-ws.writeSlot
+		}()
+		writeCtx, cancel := context.WithTimeout(context.Background(), ws.writeTimeout)
+		defer cancel()
+		err := ws.conn.Write(writeCtx, websocket.MessageText, body)
+		if err != nil {
+			ws.fail(fmt.Errorf("aria2g: WebSocket write: %w", err))
+		}
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-ws.closed:
+		return ws.closeError()
+	}
 }
 
 func (ws *wsTransport) register(id uint64, ch chan response) error {
