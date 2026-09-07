@@ -626,6 +626,11 @@ func (n Notification) DecodeEvent() (Event, error) {
 	return events[0], nil
 }
 
+type wsBatch struct {
+	requests  []request
+	responses chan []response
+}
+
 type wsTransport struct {
 	conn          *websocket.Conn
 	maxBytes      int64
@@ -633,6 +638,7 @@ type wsTransport struct {
 	writeTimeout  time.Duration
 	mu            sync.Mutex
 	pending       map[uint64]chan response
+	batches       map[uint64]*wsBatch
 	closed        chan struct{}
 	closeOnce     sync.Once
 	err           error
@@ -713,6 +719,7 @@ func DialWebSocketWithConfig(ctx context.Context, cfg Config) (*Client, error) {
 		writeSlot:     make(chan struct{}, 1),
 		writeTimeout:  writeTimeout,
 		pending:       make(map[uint64]chan response),
+		batches:       make(map[uint64]*wsBatch),
 		closed:        make(chan struct{}),
 		notifications: make(chan Notification),
 		notifyInput:   make(chan Notification),
@@ -778,17 +785,29 @@ func (ws *wsTransport) call(ctx context.Context, req request) (response, error) 
 }
 
 func (ws *wsTransport) batch(ctx context.Context, requests []request) ([]response, error) {
-	channels := make([]chan response, len(requests))
-	for i, req := range requests {
-		channels[i] = make(chan response, 1)
-		if err := ws.register(req.ID, channels[i]); err != nil {
-			for j := range i {
-				ws.unregister(requests[j].ID)
-			}
-			return nil,
-				err
-		}
+	batch := &wsBatch{
+		requests:  requests,
+		responses: make(chan []response, 1),
 	}
+	ws.mu.Lock()
+	select {
+	case <-ws.closed:
+		ws.mu.Unlock()
+
+		return nil, ws.closeError()
+	default:
+	}
+	for _, req := range requests {
+		ws.batches[req.ID] = batch
+	}
+	ws.mu.Unlock()
+	defer func() {
+		ws.mu.Lock()
+		for _, req := range requests {
+			delete(ws.batches, req.ID)
+		}
+		ws.mu.Unlock()
+	}()
 
 	body, err := json.Marshal(requests)
 	if err == nil {
@@ -796,30 +815,17 @@ func (ws *wsTransport) batch(ctx context.Context, requests []request) ([]respons
 	}
 
 	if err != nil {
-		for _, req := range requests {
-			ws.unregister(req.ID)
-		}
-
 		return nil, fmt.Errorf("aria2g: WebSocket batch write: %w", err)
 	}
 
-	responses := make([]response, 0, len(requests))
-
-	for i, ch := range channels {
-		select {
-		case rpc := <-ch:
-			responses = append(responses, rpc)
-		case <-ctx.Done():
-			for j := i; j < len(requests); j++ {
-				ws.unregister(requests[j].ID)
-			}
-			return nil, ctx.Err()
-		case <-ws.closed:
-			return nil, ws.closeError()
-		}
+	select {
+	case responses := <-batch.responses:
+		return responses, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-ws.closed:
+		return nil, ws.closeError()
 	}
-
-	return responses, nil
 }
 
 func (ws *wsTransport) write(ctx context.Context, body []byte) error {
@@ -911,24 +917,66 @@ func (ws *wsTransport) readLoop() {
 			return
 		}
 
-		var messages []json.RawMessage
-
 		if data[0] == '[' {
-			if err := json.Unmarshal(data, &messages); err != nil {
+			var responses []response
+			if err := json.Unmarshal(data, &responses); err != nil {
 				ws.fail(fmt.Errorf("aria2g: decode WebSocket batch: %w", err))
 				return
 			}
-		} else {
-			messages = []json.RawMessage{data}
-		}
 
-		for _, message := range messages {
-			if err := ws.route(message); err != nil {
+			if err := ws.routeBatch(responses); err != nil {
 				ws.fail(err)
 				return
 			}
+		} else if err := ws.route(data); err != nil {
+			ws.fail(err)
+			return
 		}
 	}
+}
+
+func (ws *wsTransport) routeBatch(responses []response) error {
+	if len(responses) == 0 {
+		return errors.New("aria2g: received empty WebSocket batch")
+	}
+	ws.mu.Lock()
+	defer ws.mu.Unlock()
+	var batch *wsBatch
+	for _, rpc := range responses {
+		if ws.pending[rpc.ID] != nil {
+			return fmt.Errorf("aria2g: batch response includes single-call ID %d", rpc.ID)
+		}
+
+		if candidate := ws.batches[rpc.ID]; candidate != nil {
+			batch = candidate
+			break
+		}
+	}
+	// Replies containing only IDs that are no longer pending can arrive after a caller canceled its batch.
+	if batch == nil {
+		return nil
+	}
+
+	if len(responses) != len(batch.requests) {
+		return fmt.Errorf("aria2g: received %d batch responses for %d requests", len(responses), len(batch.requests))
+	}
+	seen := make(map[uint64]struct{}, len(responses))
+	for _, rpc := range responses {
+		if ws.batches[rpc.ID] != batch {
+			return fmt.Errorf("aria2g: unexpected batch response ID %d", rpc.ID)
+		}
+
+		if _, duplicate := seen[rpc.ID]; duplicate {
+			return fmt.Errorf("aria2g: duplicate response ID %d", rpc.ID)
+		}
+		seen[rpc.ID] = struct{}{}
+	}
+	for _, req := range batch.requests {
+		delete(ws.batches, req.ID)
+	}
+	batch.responses <- responses
+
+	return nil
 }
 
 func (ws *wsTransport) route(data []byte) error {
@@ -958,6 +1006,11 @@ func (ws *wsTransport) route(data []byte) error {
 	}
 
 	ws.mu.Lock()
+	if ws.batches[rpc.ID] != nil {
+		ws.mu.Unlock()
+
+		return errors.New("aria2g: batch response must be an array")
+	}
 	ch := ws.pending[rpc.ID]
 	delete(ws.pending, rpc.ID)
 	ws.mu.Unlock()
@@ -981,6 +1034,7 @@ func (ws *wsTransport) finish(err error) bool {
 		ws.mu.Lock()
 		ws.err = err
 		ws.pending = make(map[uint64]chan response)
+		ws.batches = make(map[uint64]*wsBatch)
 		close(ws.closed)
 		ws.mu.Unlock()
 		finished = true

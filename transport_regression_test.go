@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -335,5 +336,142 @@ func TestHTTPErrorEnvelopeValidation(t *testing.T) {
 				t.Fatalf("error = %v, want HTTP error retaining body", err)
 			}
 		})
+	}
+}
+
+func TestWebSocketBatchRejectsMalformedFrames(t *testing.T) {
+	for _, kind := range []string{"duplicate", "extra", "missing", "unrelated", "empty", "single"} {
+		t.Run(kind, func(t *testing.T) {
+			server := newRPCWebSocketServer(t, func(data []byte) []byte {
+				var requests []request
+				_ = json.Unmarshal(data, &requests)
+				first := response{
+					JSONRPC: "2.0",
+					ID:      requests[0].ID,
+					Result:  json.RawMessage(`"ok"`),
+				}
+				second := first
+				second.ID = requests[1].ID
+				responses := []response{first, second}
+				switch kind {
+				case "duplicate":
+					responses[1] = first
+				case "extra":
+					responses = append(responses, first)
+				case "missing":
+					responses = responses[:1]
+				case "unrelated":
+					responses[1].ID = 999
+				case "empty":
+					responses = []response{}
+				case "single":
+					data, _ = json.Marshal(first)
+
+					return data
+				}
+				data, _ = json.Marshal(responses)
+
+				return data
+			})
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			client, err := DialWebSocket(ctx, server.URL, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+			_, err = client.Batch(ctx, []MethodCall{
+				{Method: "getVersion"},
+				{Method: "getGlobalStat"},
+			})
+			if err == nil || errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "aria2g:") {
+				t.Fatalf("error = %v, want prompt protocol rejection", err)
+			}
+		})
+	}
+}
+
+func TestWebSocketBatchIgnoresCanceledReply(t *testing.T) {
+	received := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		var canceledReply []byte
+		for i := range 2 {
+			_, data, err := conn.Read(r.Context())
+			if err != nil {
+				return
+			}
+			var requests []request
+			_ = json.Unmarshal(data, &requests)
+			responses := make([]response, len(requests))
+			for j, req := range requests {
+				responses[len(requests)-1-j] = response{
+					JSONRPC: "2.0",
+					ID:      req.ID,
+					Result:  json.RawMessage(`"` + req.Method + `"`),
+				}
+			}
+			data, _ = json.Marshal(responses)
+			if i == 0 {
+				canceledReply = data
+				close(received)
+				continue
+			}
+
+			if err := conn.Write(r.Context(), websocket.MessageText, canceledReply); err != nil {
+				return
+			}
+
+			if err := conn.Write(r.Context(), websocket.MessageText, data); err != nil {
+				return
+			}
+		}
+		_, _, _ = conn.Read(r.Context())
+	}))
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	client, err := DialWebSocket(ctx, server.URL, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	callCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	done := make(chan error, 1)
+	go func() {
+		_, err := client.Batch(callCtx, []MethodCall{{Method: "canceled"}})
+		done <- err
+	}()
+	select {
+	case <-received:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	stop()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	results, err := client.Batch(ctx, []MethodCall{
+		{Method: "first"},
+		{Method: "second"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []string{"aria2.first", "aria2.second"} {
+		var result string
+		if err := results[i].Decode(&result); err != nil || result != want {
+			t.Fatalf("result %d = %q, %v", i, result, err)
+		}
 	}
 }
